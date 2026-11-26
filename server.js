@@ -6,14 +6,14 @@ require('dotenv').config();
 const app = express();
 
 app.use(cors({
-  origin: '*', 
+  origin: '*',
   methods: ['GET', 'POST', 'OPTIONS'],
   allowedHeaders: ['Content-Type', 'Authorization']
 }));
 
 app.use(express.json());
 
-// Configuración de conexión a Azure Postgres
+// Configuración de conexión a Azure Postgres (tienditabd: toma de inventario)
 const pool = new Pool({
     user: process.env.DB_USER,
     host: process.env.DB_HOST,
@@ -22,6 +22,21 @@ const pool = new Pool({
     port: 5432,
     ssl: { rejectUnauthorized: false } // Requerido para Azure
 });
+
+// ✅ NUEVO: conexión a comercialdb (productos, proveedores, compras, precios, existencias)
+// Mismo servidor de Azure, otra base de datos.
+const poolComercial = new Pool({
+    user: process.env.DB_USER_COMERCIAL || process.env.DB_USER,
+    host: process.env.DB_HOST_COMERCIAL || process.env.DB_HOST,
+    database: process.env.DB_NAME_COMERCIAL || 'comercialdb',
+    password: process.env.DB_PASSWORD_COMERCIAL || process.env.DB_PASSWORD,
+    port: 5432,
+    ssl: { rejectUnauthorized: false }
+});
+
+// ✅ NUEVO: rutas de recepción de compras → /api/reception/...
+const receptionRoutes = require('./routes/reception.routes');
+app.use('/api/reception', receptionRoutes(poolComercial));
 
 // --- 1. ESTADO DE LA CORRIDA ---
 app.get('/estado-corrida', async (req, res) => {
@@ -74,14 +89,14 @@ app.get('/consultar/:codigo/:almacen', async (req, res) => {
 
         // Buscar duplicado en la corrida actual
         const dup = await pool.query(`
-            SELECT usuario FROM inventario 
-            WHERE codigo = $1 AND almacen = $2 
+            SELECT usuario FROM inventario
+            WHERE codigo = $1 AND almacen = $2
             AND id_corrida = (SELECT id FROM corridas WHERE activa = TRUE ORDER BY id DESC LIMIT 1)
         `, [codigo, almacen]);
 
-        res.json({ 
-            existe: true, 
-            nombre: prod.rows[0].nombre, 
+        res.json({
+            existe: true,
+            nombre: prod.rows[0].nombre,
             repetido: dup.rows.length > 0,
             mensajeRepetido: dup.rows.length > 0 ? `Ya registrado por ${dup.rows[0].usuario}` : ""
         });
@@ -105,8 +120,8 @@ app.post('/borrar-captura', async (req, res) => {
     const { codigo, almacen } = req.body;
     try {
         await pool.query(`
-            DELETE FROM inventario 
-            WHERE codigo = $1 AND almacen = $2 
+            DELETE FROM inventario
+            WHERE codigo = $1 AND almacen = $2
             AND id_corrida = (SELECT id FROM corridas WHERE activa = TRUE ORDER BY id DESC LIMIT 1)
         `, [codigo, almacen]);
         res.json({ success: true });
@@ -114,18 +129,17 @@ app.post('/borrar-captura', async (req, res) => {
 });
 
 
-// --- ENDPOINT DE EXPORTACIÓN CORREGIDO Y COMPLETO ---
 // --- ENDPOINT DE EXPORTACIÓN CORREGIDO (AGRUPADO POR ALMACÉN Y SUMA USUARIOS) ---
 app.get('/exportar-csv/:id', async (req, res) => {
     try {
         const { id } = req.params;
         const result = await pool.query(`
-            SELECT 
-                i.almacen, 
-                i.codigo, 
-                i.nombre, 
-                SUM(i.cantidad) as cantidad_total, 
-                STRING_AGG(DISTINCT i.usuario, ', ') as usuarios_lista, 
+            SELECT
+                i.almacen,
+                i.codigo,
+                i.nombre,
+                SUM(i.cantidad) as cantidad_total,
+                STRING_AGG(DISTINCT i.usuario, ', ') as usuarios_lista,
                 MAX(i.fecha) as fecha_final,
                 -- Si no existe en la tabla productos, es un NUEVO
                 CASE WHEN p.codigo IS NULL THEN 'SÍ' ELSE 'NO' END as es_nuevo
@@ -135,9 +149,9 @@ app.get('/exportar-csv/:id', async (req, res) => {
             GROUP BY i.almacen, i.codigo, i.nombre, p.codigo
             ORDER BY es_nuevo ASC, i.almacen ASC, i.nombre ASC
         `, [id]);
-        
+
         const header = "Almacen,Codigo,Nombre,Cantidad Total,Usuarios,Ultimo Registro,Nuevo en Sistema\n";
-        
+
         const rows = result.rows.map(r => {
             const fechaFormateada = r.fecha_final ? new Date(r.fecha_final).toISOString().replace(/T/, ' ').replace(/\..+/, '') : '---';
             const codigoExcel = `="${r.codigo}"`; // Evita el +E12
@@ -148,7 +162,7 @@ app.get('/exportar-csv/:id', async (req, res) => {
 
         res.setHeader('Content-Type', 'text/csv; charset=utf-8');
         res.setHeader('Content-Disposition', `attachment; filename=inventario_gdl_${id}.csv`);
-        res.status(200).send('\uFEFF' + header + rows);
+        res.status(200).send('﻿' + header + rows);
     } catch (err) { res.status(500).send("Error al generar reporte"); }
 });
 
@@ -194,15 +208,14 @@ app.post('/almacenes-delete', async (req, res) => {
 app.get('/exportar-final', async (req, res) => {
     try {
         const result = await pool.query(`
-            SELECT i.*, c.fecha_inicio as inicio_inventario 
-            FROM inventario i 
-            JOIN corridas c ON i.id_corrida = c.id 
+            SELECT i.*, c.fecha_inicio as inicio_inventario
+            FROM inventario i
+            JOIN corridas c ON i.id_corrida = c.id
             WHERE i.id_corrida = (SELECT id FROM corridas ORDER BY id DESC LIMIT 1)
         `);
         res.json(result.rows);
     } catch (err) { res.status(500).json({ error: err.message }); }
 });
-
 
 
 app.get('/corridas', async (req, res) => {
@@ -217,22 +230,23 @@ app.get('/consultar-todo/:id', async (req, res) => {
     try {
         const { id } = req.params;
         const result = await pool.query(`
-            SELECT 
-                usuario, 
-                almacen, 
-                codigo, 
-                nombre, 
-                SUM(cantidad) as cantidad, 
-                MAX(fecha) as fecha 
-            FROM inventario 
+            SELECT
+                usuario,
+                almacen,
+                codigo,
+                nombre,
+                SUM(cantidad) as cantidad,
+                MAX(fecha) as fecha
+            FROM inventario
             WHERE id_corrida = $1
             GROUP BY usuario, almacen, codigo, nombre
             ORDER BY fecha DESC
         `, [id]);
         res.json(result.rows);
-    } catch (err) { 
-        res.status(500).json({ error: err.message }); 
+    } catch (err) {
+        res.status(500).json({ error: err.message });
     }
 });
+
 const PORT = process.env.PORT || 8080;
 app.listen(PORT, () => console.log(`🚀 Postgres API lista en puerto ${PORT}`));
