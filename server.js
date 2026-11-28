@@ -36,7 +36,8 @@ const poolComercial = new Pool({
 
 // ✅ NUEVO: rutas de recepción de compras → /api/reception/...
 const receptionRoutes = require('./routes/reception.routes');
-app.use('/api/reception', receptionRoutes(poolComercial));
+// poolComercial → compras/precios | pool → existencia oficial (toma de inventario)
+app.use('/api/reception', receptionRoutes(poolComercial, pool));
 
 // --- 1. ESTADO DE LA CORRIDA ---
 app.get('/estado-corrida', async (req, res) => {

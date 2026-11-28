@@ -17,7 +17,10 @@ const n = (v) => Number(v) || 0;
 const r2 = (v) => Math.round(v * 100) / 100;
 const r4 = (v) => Math.round(v * 10000) / 10000;
 
-module.exports = function receptionRoutes(pool) {
+// pool    → comercialdb (productos, proveedores, compras, precios)
+// poolInv → tienditabd  (toma de inventario: la existencia OFICIAL)
+module.exports = function receptionRoutes(pool, poolInv) {
+  if (!poolInv) throw new Error('receptionRoutes: falta el pool de tienditabd (inventario)');
   const router = express.Router();
 
   // ============================================================
@@ -49,13 +52,15 @@ module.exports = function receptionRoutes(pool) {
   });
 
   // ============================================================
-  // GET /api/reception/product/:sku?org_id=1&warehouse_id=1
-  // Producto + precio actual + proveedores + última compra + historial + existencia
+  // GET /api/reception/product/:sku?org_id=1&warehouse_id=1&almacen=NOMBRE
+  // Producto + precio actual + proveedores + última compra + historial
+  // + existencia OFICIAL (suma de la pestaña Inventario en la toma más reciente)
   // ============================================================
   router.get('/product/:sku', async (req, res) => {
     const sku = String(req.params.sku || '').trim();
     const orgId = Number(req.query.org_id) || 1;
     const warehouseId = Number(req.query.warehouse_id) || 1;
+    const almacen = String(req.query.almacen || '').trim();
     if (!sku) return res.status(400).json({ error: 'SKU requerido' });
 
     try {
@@ -64,7 +69,13 @@ module.exports = function receptionRoutes(pool) {
            FROM products WHERE sku = $1`,
         [sku]
       );
-      if (prod.rows.length === 0) return res.json({ exists: false, sku });
+      const inv = await stockInventario(poolInv, sku, almacen);
+
+      if (prod.rows.length === 0) {
+        // No está en comercialdb: si existe en el catálogo de Inventario, devolvemos su nombre
+        const nom = await poolInv.query('SELECT nombre FROM productos WHERE codigo::text = $1 LIMIT 1', [sku]);
+        return res.json({ exists: false, sku, nombre_inventario: nom.rows[0] ? nom.rows[0].nombre : null, inventory: inv });
+      }
 
       const p = prod.rows[0];
 
@@ -153,7 +164,9 @@ module.exports = function receptionRoutes(pool) {
           profit_pct: n(h.profit_pct),
           date: h.created_at,
         })),
-        stock: stock.rows[0] ? n(stock.rows[0].quantity) : 0,
+        stock: inv.cantidad,                                        // existencia OFICIAL (pestaña Inventario)
+        inventory: inv,                                             // { corrida_id, corrida_activa, almacen, cantidad }
+        stock_pos: stock.rows[0] ? n(stock.rows[0].quantity) : 0,  // existencia de comercialdb (informativa)
       });
     } catch (err) {
       console.error('[reception/product]', err);
@@ -168,6 +181,8 @@ module.exports = function receptionRoutes(pool) {
   // Body:
   // {
   //   org_id, warehouse_id, user_id,
+  //   almacen: 'NOMBRE',      // almacén de la pestaña Inventario (almacenes_app.nombre)
+  //   usuario: 'NOMBRE',      // usuario de la pestaña Inventario (usuarios_app.nombre)
   //   provider: { id } | { is_new: true, name, rfc },
   //   document_type: 'factura' | 'remision',
   //   document_ref: 'A-123' | null,
@@ -188,6 +203,8 @@ module.exports = function receptionRoutes(pool) {
     const orgId = Number(b.org_id) || 1;
     const warehouseId = Number(b.warehouse_id) || 1;
     const userId = b.user_id ? Number(b.user_id) : null;
+    const almacen = String(b.almacen || '').trim();
+    const usuarioInv = `RECEPCIÓN - ${String(b.usuario || 'APP').trim()}`;
     const docType = b.document_type;
     const items = Array.isArray(b.items) ? b.items : [];
 
@@ -198,6 +215,8 @@ module.exports = function receptionRoutes(pool) {
       return res.status(400).json({ error: 'Proveedor inválido' });
     if (items.length === 0)
       return res.status(400).json({ error: 'La recepción no tiene productos' });
+    if (!almacen)
+      return res.status(400).json({ error: 'Falta el almacén' });
 
     const skus = new Set();
     const lineas = [];
@@ -256,8 +275,16 @@ module.exports = function receptionRoutes(pool) {
     const taxTotal = r2(total - subtotal);
 
     const client = await pool.connect();
+    const invClient = await poolInv.connect();
     try {
       await client.query('BEGIN');
+      await invClient.query('BEGIN');
+
+      // Toma de inventario más reciente (activa o la última cerrada): ahí vive la existencia oficial
+      const corr = await invClient.query('SELECT id FROM corridas ORDER BY id DESC LIMIT 1');
+      if (corr.rows.length === 0)
+        throw httpError(409, 'No hay ninguna toma de inventario registrada. Inicia una en la pestaña Inventario.');
+      const corridaId = corr.rows[0].id;
 
       // ---------- 1. Proveedor ----------
       let providerId;
@@ -384,28 +411,71 @@ module.exports = function receptionRoutes(pool) {
            `${docType === 'factura' ? 'Factura' : 'Remisión'} ${b.document_ref || ''}`.trim()]
         );
 
-        resultado.push({ sku: l.sku, product_id: productId, quantity: l.qty, stock_after: after });
+        // 3h. EXISTENCIA OFICIAL: se suma en la toma de inventario (tienditabd)
+        const invAntes = await invClient.query(
+          `SELECT COALESCE(SUM(cantidad), 0) AS total FROM inventario
+            WHERE codigo::text = $1 AND almacen = $2 AND id_corrida = $3`,
+          [l.sku, almacen, corridaId]
+        );
+        // Mismo nombre que ya usa la toma de inventario (el reporte CSV agrupa por código + nombre)
+        const nomInv = await invClient.query(
+          `SELECT COALESCE(
+             (SELECT nombre FROM inventario WHERE codigo::text = $1 ORDER BY fecha DESC NULLS LAST LIMIT 1),
+             (SELECT nombre FROM productos  WHERE codigo::text = $1 LIMIT 1)
+           ) AS nombre`,
+          [l.sku]
+        );
+        const productName = nomInv.rows[0].nombre
+          || l.name
+          || (await client.query('SELECT name FROM products WHERE id = $1', [productId])).rows[0].name;
+        await invClient.query(
+          `INSERT INTO inventario (codigo, nombre, cantidad, almacen, usuario, id_corrida)
+           VALUES ($1, $2, $3, $4, $5, $6)`,
+          [l.sku, productName, l.qty, almacen, usuarioInv, corridaId]
+        );
+        const invDespues = n(invAntes.rows[0].total) + l.qty;
+
+        resultado.push({ sku: l.sku, product_id: productId, quantity: l.qty, stock_after: invDespues, stock_pos_after: after });
       }
 
       await client.query('COMMIT');
+      await invClient.query('COMMIT');
       res.json({
         success: true,
         purchase_id: purchaseId,
+        corrida_id: corridaId,
         provider_id: providerId,
         subtotal, tax_total: taxTotal, total,
         items: resultado,
       });
     } catch (err) {
       await client.query('ROLLBACK').catch(() => {});
+      await invClient.query('ROLLBACK').catch(() => {});
       console.error('[reception POST]', err);
       res.status(err.status || 500).json({ error: err.status ? err.message : 'Error al registrar la recepción' });
     } finally {
       client.release();
+      invClient.release();
     }
   });
 
   return router;
 };
+
+// Existencia oficial = suma de lo capturado en la pestaña Inventario para ese código y almacén,
+// en la toma (corrida) más reciente.
+async function stockInventario(db, codigo, almacen) {
+  const c = await db.query('SELECT id, activa FROM corridas ORDER BY id DESC LIMIT 1');
+  if (c.rows.length === 0) return { corrida_id: null, corrida_activa: false, almacen, cantidad: 0 };
+  const { id, activa } = c.rows[0];
+  if (!almacen) return { corrida_id: id, corrida_activa: !!activa, almacen, cantidad: 0 };
+  const s = await db.query(
+    `SELECT COALESCE(SUM(cantidad), 0) AS total FROM inventario
+      WHERE codigo::text = $1 AND almacen = $2 AND id_corrida = $3`,
+    [codigo, almacen, id]
+  );
+  return { corrida_id: id, corrida_activa: !!activa, almacen, cantidad: Number(s.rows[0].total) || 0 };
+}
 
 function httpError(status, message) {
   const e = new Error(message);
