@@ -8,7 +8,7 @@
 const express = require('express');
 
 // ---- Convenciones (ajústalas si pos-compras usa otras) ----
-const MOVEMENT_TYPE  = 'purchase';   // inventory_movements.movement_type
+const MOVEMENT_TYPE  = 'compra';     // inventory_movements.movement_type (igual que POST /api/purchases de pos-api)
 const REFERENCE_TYPE = 'purchase';   // inventory_movements.reference_type
 const PROFIT_BASE    = 'cost';       // 'cost' = margen sobre costo | 'price' = margen sobre venta
 const TASAS_VALIDAS  = [0, 16];
