@@ -176,9 +176,10 @@ module.exports = function receptionRoutes(pool) {
   //     sku, name, is_new,
   //     quantity,            // total de piezas
   //     boxes, pieces_per_box,
-  //     tax_rate,            // 0 | 16
+  //     tax_rate,            // IVA del COSTO: 0 | 16 (en remisión siempre 0)
+  //     sale_tax_rate,       // IVA del producto en la VENTA: 0 | 16 (si falta, se usa tax_rate)
   //     unit_cost,           // costo por pieza TAL COMO LO COBRA el proveedor (con IVA si tax_rate > 0)
-  //     price_with_tax       // precio de venta por pieza (con IVA si tax_rate > 0)
+  //     price_with_tax       // PRECIO FINAL de venta por pieza (lo que se cobra en caja; NO se le suma IVA)
   //   }]
   // }
   // ============================================================
@@ -205,7 +206,10 @@ module.exports = function receptionRoutes(pool) {
       const qty = parseInt(it.quantity, 10);
       const unitCost = n(it.unit_cost);
       const price = n(it.price_with_tax);
-      let tasa = docType === 'remision' ? 0 : n(it.tax_rate);
+      // IVA del costo: factura → el indicado (16 por defecto); remisión → 0
+      const tasa = docType === 'remision' ? 0 : (it.tax_rate == null ? 16 : n(it.tax_rate));
+      // IVA del producto al venderlo (en remisión puede ser 16)
+      const tasaVenta = it.sale_tax_rate == null ? tasa : n(it.sale_tax_rate);
 
       if (!sku) return res.status(400).json({ error: `Producto ${i + 1}: SKU vacío` });
       if (skus.has(sku)) return res.status(400).json({ error: `SKU repetido: ${sku}` });
@@ -214,13 +218,17 @@ module.exports = function receptionRoutes(pool) {
       if (!(unitCost > 0)) return res.status(400).json({ error: `${sku}: costo inválido` });
       if (!(price > 0)) return res.status(400).json({ error: `${sku}: precio de venta inválido` });
       if (!TASAS_VALIDAS.includes(tasa)) return res.status(400).json({ error: `${sku}: tasa de IVA inválida` });
+      if (!TASAS_VALIDAS.includes(tasaVenta)) return res.status(400).json({ error: `${sku}: tasa de IVA de venta inválida` });
 
       // El servidor recalcula todo; no confía en los montos del cliente
-      const f = 1 + tasa / 100;
-      const costNoTax = unitCost / f;
-      const priceNoTax = price / f;
-      const profit = priceNoTax - costNoTax;
-      const base = PROFIT_BASE === 'price' ? priceNoTax : costNoTax;
+      // - El IVA solo se descuenta del COSTO (factura con IVA).
+      // - El precio de venta es el precio final: se guarda tal cual en price_with_tax (lo que cobra el POS).
+      //   price_no_tax es solo el desglose informativo para facturación.
+      // - Utilidad = precio de venta − costo sin IVA.
+      const costNoTax = unitCost / (1 + tasa / 100);
+      const priceNoTax = price / (1 + tasaVenta / 100);
+      const profit = price - costNoTax;
+      const base = PROFIT_BASE === 'price' ? price : costNoTax;
       const boxes = parseInt(it.boxes, 10) || 0;
       const ppb = parseInt(it.pieces_per_box, 10) || 1;
 
@@ -231,6 +239,7 @@ module.exports = function receptionRoutes(pool) {
         qty, boxes, ppb,
         loosePieces: boxes > 0 ? Math.max(qty - boxes * ppb, 0) : qty,
         tasa,
+        tasaVenta,
         costNoTax: r4(costNoTax),
         boxCostNoTax: boxes > 0 ? r2(costNoTax * ppb) : null,
         subtotal: r2(costNoTax * qty),
@@ -326,7 +335,7 @@ module.exports = function receptionRoutes(pool) {
              (org_id, sku, cost_no_tax, price_no_tax, price_with_tax, tax_rate,
               profit, profit_pct, created_by, notes)
            VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
-          [orgId, l.sku, r2(l.costNoTax), l.priceNoTax, l.priceWithTax, l.tasa,
+          [orgId, l.sku, r2(l.costNoTax), l.priceNoTax, l.priceWithTax, l.tasaVenta,
            l.profit, l.profitPct, userId, `Recepción compra #${purchaseId}`]
         );
 
