@@ -428,6 +428,14 @@ module.exports = function receptionRoutes(pool, poolInv) {
         const productName = nomInv.rows[0].nombre
           || l.name
           || (await client.query('SELECT name FROM products WHERE id = $1', [productId])).rows[0].name;
+        // ✅ NUEVO: el producto también queda en el catálogo de Inventario (tienditabd.productos)
+        //    para que en las tomas de inventario ya se reconozca. Si ya existe, no se toca.
+        await invClient.query(
+          `INSERT INTO productos (codigo, nombre) VALUES ($1, $2)
+           ON CONFLICT (codigo) DO NOTHING`,
+          [l.sku, productName]
+        );
+
         await invClient.query(
           `INSERT INTO inventario (codigo, nombre, cantidad, almacen, usuario, id_corrida)
            VALUES ($1, $2, $3, $4, $5, $6)`,
@@ -456,6 +464,73 @@ module.exports = function receptionRoutes(pool, poolInv) {
     } finally {
       client.release();
       invClient.release();
+    }
+  });
+
+  // ============================================================
+  // ✅ NUEVO: Sincronizar catálogos (una vez, o cuando quieras)
+  //
+  // GET  /api/reception/sync-catalogo?org_id=1  → solo REVISA (no cambia nada)
+  // POST /api/reception/sync-catalogo?org_id=1  → copia a tienditabd.productos los productos
+  //                                                de comercialdb que Inventario aún no conoce
+  // ============================================================
+  async function compararCatalogos(orgId) {
+    const comercial = await pool.query(
+      `SELECT p.sku, p.name
+         FROM products p
+         JOIN organization_products op ON op.product_id = p.id AND op.org_id = $1 AND op.is_active = TRUE`,
+      [orgId]
+    );
+    const inv = await poolInv.query('SELECT codigo, nombre FROM productos');
+    const enInventario = new Set(inv.rows.map(r => String(r.codigo).trim()));
+    const enComercial = new Set(comercial.rows.map(r => String(r.sku).trim()));
+
+    const faltanEnInventario = comercial.rows.filter(r => !enInventario.has(String(r.sku).trim()));
+    const soloEnInventario = inv.rows.filter(r => !enComercial.has(String(r.codigo).trim()));
+    return { faltanEnInventario, soloEnInventario };
+  }
+
+  router.get('/sync-catalogo', async (req, res) => {
+    const orgId = Number(req.query.org_id) || 1;
+    try {
+      const { faltanEnInventario, soloEnInventario } = await compararCatalogos(orgId);
+      res.json({
+        faltan_en_inventario: faltanEnInventario.length,
+        solo_en_inventario: soloEnInventario.length,
+        // muestra para revisar
+        ejemplo_faltan_en_inventario: faltanEnInventario.slice(0, 50).map(r => ({ codigo: r.sku, nombre: r.name })),
+        ejemplo_solo_en_inventario: soloEnInventario.slice(0, 50),
+      });
+    } catch (err) {
+      console.error('[sync-catalogo GET]', err);
+      res.status(500).json({ error: err.message });
+    }
+  });
+
+  router.post('/sync-catalogo', async (req, res) => {
+    const orgId = Number(req.query.org_id || (req.body && req.body.org_id)) || 1;
+    try {
+      const { faltanEnInventario, soloEnInventario } = await compararCatalogos(orgId);
+      let insertados = 0;
+      if (faltanEnInventario.length) {
+        const r = await poolInv.query(
+          `INSERT INTO productos (codigo, nombre)
+           SELECT * FROM unnest($1::varchar[], $2::varchar[])
+           ON CONFLICT (codigo) DO NOTHING`,
+          [faltanEnInventario.map(x => String(x.sku).trim()), faltanEnInventario.map(x => x.name)]
+        );
+        insertados = r.rowCount;
+      }
+      res.json({
+        success: true,
+        copiados_a_inventario: insertados,
+        // Estos existen solo en Inventario: no se pasan al POS porque no tienen precio.
+        // Entrarán al POS cuando se reciban por Recepción.
+        solo_en_inventario: soloEnInventario.length,
+      });
+    } catch (err) {
+      console.error('[sync-catalogo POST]', err);
+      res.status(500).json({ error: err.message });
     }
   });
 

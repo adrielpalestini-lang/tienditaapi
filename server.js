@@ -61,12 +61,128 @@ app.post('/iniciar-corrida', async (req, res) => {
 });
 
 // --- 3. FINALIZAR CORRIDA ---
+// ✅ MODIFICADO: al finalizar, la existencia de cada producto (comercialdb.inventory)
+//    se actualiza a lo que se contó en la toma, y queda un movimiento de ajuste con la diferencia.
 app.post('/finalizar-corrida', async (req, res) => {
     try {
-        await pool.query('UPDATE corridas SET activa = FALSE, fecha_fin = CURRENT_TIMESTAMP WHERE activa = TRUE');
-        res.json({ success: true });
+        const act = await pool.query('SELECT id FROM corridas WHERE activa = TRUE ORDER BY id DESC LIMIT 1');
+        if (!act.rows.length) return res.json({ success: true, mensaje: 'No había toma activa' });
+        const corridaId = act.rows[0].id;
+
+        // Aplica el conteo y cierra la corrida (si algo falla, no se cierra)
+        const resumen = await aplicarConteo(corridaId, true);
+        res.json({ success: true, corrida_id: corridaId, ...resumen });
     } catch (err) { res.status(500).json({ error: err.message }); }
 });
+
+// ✅ NUEVO: volver a aplicar una toma ya cerrada (por ejemplo, la última antes de este cambio)
+app.post('/aplicar-corrida/:id', async (req, res) => {
+    try {
+        const resumen = await aplicarConteo(Number(req.params.id), false);
+        res.json({ success: true, corrida_id: Number(req.params.id), ...resumen });
+    } catch (err) { res.status(500).json({ error: err.message }); }
+});
+
+// ---------- Aplica lo contado en una toma a la existencia (comercialdb.inventory) ----------
+const INV_ORG_ID = Number(process.env.INV_ORG_ID) || 1;                     // organización de la tienda
+const INV_WAREHOUSE_DEFAULT = Number(process.env.INV_WAREHOUSE_DEFAULT) || 1; // almacén si el nombre no coincide
+const INV_USER_ID = process.env.INV_USER_ID ? Number(process.env.INV_USER_ID) : null;
+
+async function aplicarConteo(corridaId, cerrarCorrida) {
+    // 1. Totales contados por código y almacén (incluye lo sumado por Recepción en esa toma)
+    const conteo = await pool.query(`
+        SELECT codigo, almacen, SUM(cantidad) AS total
+          FROM inventario
+         WHERE id_corrida = $1
+         GROUP BY codigo, almacen
+    `, [corridaId]);
+
+    const client = await poolComercial.connect();
+    try {
+        await client.query('BEGIN');
+
+        // 2. Almacenes: el nombre de Inventario se empata con warehouses.name (sin importar mayúsculas)
+        const whs = await client.query('SELECT id, name FROM warehouses WHERE org_id = $1', [INV_ORG_ID]);
+        const whPorNombre = new Map(whs.rows.map(w => [String(w.name).trim().toUpperCase(), w.id]));
+        const almacenesSinEmpatar = new Set();
+
+        // Suma por (código, almacén del POS): si varios almacenes de Inventario caen en el mismo, se suman
+        const porProductoAlmacen = new Map();
+        for (const r of conteo.rows) {
+            const nombreAlm = String(r.almacen || '').trim().toUpperCase();
+            let whId = whPorNombre.get(nombreAlm);
+            if (!whId) { whId = INV_WAREHOUSE_DEFAULT; almacenesSinEmpatar.add(r.almacen); }
+            const key = `${String(r.codigo).trim()}|${whId}`;
+            porProductoAlmacen.set(key, (porProductoAlmacen.get(key) || 0) + Number(r.total));
+        }
+
+        // 3. Productos del POS por código
+        const codigos = [...new Set(conteo.rows.map(r => String(r.codigo).trim()))];
+        const prods = await client.query('SELECT id, sku FROM products WHERE sku = ANY($1::varchar[])', [codigos]);
+        const prodPorSku = new Map(prods.rows.map(p => [String(p.sku).trim(), p.id]));
+        const sinProducto = new Set();
+
+        let actualizados = 0, sinCambio = 0;
+        for (const [key, contado] of porProductoAlmacen) {
+            const [sku, whIdStr] = key.split('|');
+            const whId = Number(whIdStr);
+            const productId = prodPorSku.get(sku);
+            if (!productId) { sinProducto.add(sku); continue; }
+
+            const inv = await client.query(
+                `SELECT quantity FROM inventory WHERE org_id = $1 AND warehouse_id = $2 AND product_id = $3 FOR UPDATE`,
+                [INV_ORG_ID, whId, productId]
+            );
+            const antes = inv.rows.length ? Number(inv.rows[0].quantity) : 0;
+            const diferencia = contado - antes;
+            if (inv.rows.length && diferencia === 0) { sinCambio++; continue; }
+
+            if (inv.rows.length) {
+                await client.query(
+                    `UPDATE inventory SET quantity = $1, last_update = NOW()
+                      WHERE org_id = $2 AND warehouse_id = $3 AND product_id = $4`,
+                    [contado, INV_ORG_ID, whId, productId]
+                );
+            } else {
+                await client.query(
+                    `INSERT INTO inventory (org_id, warehouse_id, product_id, quantity, last_update)
+                     VALUES ($1, $2, $3, $4, NOW())`,
+                    [INV_ORG_ID, whId, productId, contado]
+                );
+            }
+
+            await client.query(
+                `INSERT INTO inventory_movements
+                   (org_id, warehouse_id, product_id, movement_type, quantity, quantity_before, quantity_after,
+                    reference_type, reference_id, user_id, notes)
+                 VALUES ($1, $2, $3, 'ajuste', $4, $5, $6, 'inventory_count', $7, $8, $9)`,
+                [INV_ORG_ID, whId, productId, Math.abs(diferencia), antes, contado, corridaId, INV_USER_ID,
+                 `Toma de inventario #${corridaId}: contado ${contado} (${diferencia >= 0 ? 'sobrante' : 'faltante'} ${Math.abs(diferencia)})`]
+            );
+            actualizados++;
+        }
+
+        // 4. Cierra la corrida solo si todo lo anterior salió bien
+        if (cerrarCorrida) {
+            await pool.query('UPDATE corridas SET activa = FALSE, fecha_fin = CURRENT_TIMESTAMP WHERE id = $1', [corridaId]);
+        }
+        await client.query('COMMIT');
+
+        return {
+            productos_actualizados: actualizados,
+            productos_sin_cambio: sinCambio,
+            // Contados pero sin registro en el POS (dar de alta por Recepción para que tengan precio y existencia)
+            codigos_sin_producto_en_pos: [...sinProducto],
+            // Nombres de almacén que no existen en warehouses: se aplicaron al almacén por defecto
+            almacenes_sin_empatar: [...almacenesSinEmpatar],
+        };
+    } catch (err) {
+        await client.query('ROLLBACK').catch(() => {});
+        throw err;
+    } finally {
+        client.release();
+    }
+}
 
 // --- 4. BUSCAR POR NOMBRE ---
 app.get('/buscar-nombre', async (req, res) => {
@@ -105,15 +221,50 @@ app.get('/consultar/:codigo/:almacen', async (req, res) => {
 });
 
 // --- 6. GUARDAR CAPTURA ---
+// ✅ MODIFICADO: si es_nuevo = true, también da de alta el producto en el catálogo (productos)
+//    para que en las siguientes tomas ya se reconozca.
 app.post('/guardar', async (req, res) => {
-    const { codigo, nombre, cantidad, almacen, usuario } = req.body;
+    const { codigo, nombre, cantidad, almacen, usuario, es_nuevo } = req.body;
+    const cod = String(codigo || '').trim();
+    const nom = String(nombre || '').trim();
+    if (!cod || !almacen || !(Number(cantidad) > 0))
+        return res.status(400).json({ error: 'Datos incompletos' });
+
+    const client = await pool.connect();
     try {
-        await pool.query(`
+        await client.query('BEGIN');
+
+        const corr = await client.query('SELECT id FROM corridas WHERE activa = TRUE ORDER BY id DESC LIMIT 1');
+        const idCorrida = corr.rows.length ? corr.rows[0].id : null;
+
+        // Alta en catálogo (solo si no existe ya ese código)
+        let altaCatalogo = false;
+        if (es_nuevo && nom) {
+            const ins = await client.query(`
+                INSERT INTO productos (codigo, nombre, id_corrida_alta, fecha_alta)
+                SELECT $1, $2, $3, NOW()
+                WHERE NOT EXISTS (SELECT 1 FROM productos WHERE codigo::text = $4)
+            `, [cod, nom, idCorrida, cod]);
+            altaCatalogo = ins.rowCount > 0;
+        }
+
+        // Siempre con el nombre del catálogo (el reporte agrupa por código + nombre)
+        const cat = await client.query('SELECT nombre FROM productos WHERE codigo::text = $1 LIMIT 1', [cod]);
+        const nombreFinal = cat.rows.length ? cat.rows[0].nombre : nom;
+
+        await client.query(`
             INSERT INTO inventario (codigo, nombre, cantidad, almacen, usuario, id_corrida)
-            VALUES ($1, $2, $3, $4, $5, (SELECT id FROM corridas WHERE activa = TRUE ORDER BY id DESC LIMIT 1))
-        `, [codigo, nombre, cantidad, almacen, usuario]);
-        res.json({ success: true });
-    } catch (err) { res.status(500).json({ error: err.message }); }
+            VALUES ($1, $2, $3, $4, $5, $6)
+        `, [cod, nombreFinal, cantidad, almacen, usuario, idCorrida]);
+
+        await client.query('COMMIT');
+        res.json({ success: true, alta_catalogo: altaCatalogo });
+    } catch (err) {
+        await client.query('ROLLBACK').catch(() => {});
+        res.status(500).json({ error: err.message });
+    } finally {
+        client.release();
+    }
 });
 
 // --- 7. BORRAR / RESETEAR ---
@@ -142,12 +293,12 @@ app.get('/exportar-csv/:id', async (req, res) => {
                 SUM(i.cantidad) as cantidad_total,
                 STRING_AGG(DISTINCT i.usuario, ', ') as usuarios_lista,
                 MAX(i.fecha) as fecha_final,
-                -- Si no existe en la tabla productos, es un NUEVO
-                CASE WHEN p.codigo IS NULL THEN 'SÍ' ELSE 'NO' END as es_nuevo
+                -- ✅ MODIFICADO: NUEVO si no está en el catálogo o si se dio de alta en ESTA toma
+                CASE WHEN p.codigo IS NULL OR p.id_corrida_alta = $1 THEN 'SÍ' ELSE 'NO' END as es_nuevo
             FROM inventario i
             LEFT JOIN productos p ON i.codigo = p.codigo
             WHERE i.id_corrida = $1
-            GROUP BY i.almacen, i.codigo, i.nombre, p.codigo
+            GROUP BY i.almacen, i.codigo, i.nombre, p.codigo, p.id_corrida_alta
             ORDER BY es_nuevo ASC, i.almacen ASC, i.nombre ASC
         `, [id]);
 
