@@ -1,9 +1,9 @@
-// routes/reception.routes.js  (pos-api)
+// routes/reception.routes.js  (API de inventario)
 // Recepción de compras desde la app móvil.
 //
 // Montaje en index.js / server.js:
 //   const receptionRoutes = require('./routes/reception.routes');
-//   app.use('/api/reception', receptionRoutes(pool));
+//   app.use('/api/reception', receptionRoutes(poolComercial, pool));
 
 const express = require('express');
 
@@ -186,6 +186,7 @@ module.exports = function receptionRoutes(pool, poolInv) {
   //   provider: { id } | { is_new: true, name, rfc },
   //   document_type: 'factura' | 'remision',
   //   document_ref: 'A-123' | null,
+  //   discount: { type: 'pct' | 'monto', value: 10 } | null,   // descuento sobre el total de la compra
   //   notes: null,
   //   items: [{
   //     sku, name, is_new,
@@ -271,8 +272,21 @@ module.exports = function receptionRoutes(pool, poolInv) {
     }
 
     const subtotal = r2(lineas.reduce((a, l) => a + l.subtotal, 0));
-    const total = r2(lineas.reduce((a, l) => a + l.subtotalWithTax, 0));
-    const taxTotal = r2(total - subtotal);
+    const totalBruto = r2(lineas.reduce((a, l) => a + l.subtotalWithTax, 0));
+    const taxTotal = r2(totalBruto - subtotal);
+
+    // ✅ NUEVO: descuento sobre el total de la compra (lo que se paga al proveedor)
+    let discountType = null, discountValue = 0, discountAmount = 0;
+    if (b.discount && n(b.discount.value) > 0) {
+      discountType = b.discount.type === 'monto' ? 'monto' : 'pct';
+      discountValue = r2(n(b.discount.value));
+      if (discountType === 'pct' && discountValue > 100)
+        return res.status(400).json({ error: 'El descuento no puede ser mayor a 100%' });
+      discountAmount = discountType === 'pct'
+        ? r2(totalBruto * discountValue / 100)
+        : Math.min(discountValue, totalBruto);
+    }
+    const total = r2(totalBruto - discountAmount);
 
     const client = await pool.connect();
     const invClient = await poolInv.connect();
@@ -309,12 +323,14 @@ module.exports = function receptionRoutes(pool, poolInv) {
       // ---------- 2. Cabecera de la compra ----------
       const pur = await client.query(
         `INSERT INTO purchases (org_id, provider_id, warehouse_id, total, subtotal, tax_total,
-                                purchase_type, folio, notes, user_id)
-         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+                                purchase_type, folio, notes, user_id,
+                                total_before_discount, discount_type, discount_value, discount_amount)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)
          RETURNING id, purchase_date`,
         [orgId, providerId, warehouseId, total, subtotal, taxTotal, docType,
          b.document_ref ? String(b.document_ref).trim() : null,
-         b.notes || 'Recepción desde app móvil', userId]
+         b.notes || 'Recepción desde app móvil', userId,
+         totalBruto, discountType, discountValue, discountAmount]
       );
       const purchaseId = pur.rows[0].id;
 
@@ -359,10 +375,10 @@ module.exports = function receptionRoutes(pool, poolInv) {
         // 3d. Precio histórico (cada recepción agrega un registro)
         await client.query(
           `INSERT INTO product_prices
-             (org_id, sku, cost_no_tax, price_no_tax, price_with_tax, tax_rate,
+             (org_id, sku, provider_id, cost_no_tax, price_no_tax, price_with_tax, tax_rate,
               profit, profit_pct, created_by, notes)
-           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)`,
-          [orgId, l.sku, r2(l.costNoTax), l.priceNoTax, l.priceWithTax, l.tasaVenta,
+           VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)`,
+          [orgId, l.sku, providerId, r2(l.costNoTax), l.priceNoTax, l.priceWithTax, l.tasaVenta,
            l.profit, l.profitPct, userId, `Recepción compra #${purchaseId}`]
         );
 
@@ -453,7 +469,10 @@ module.exports = function receptionRoutes(pool, poolInv) {
         purchase_id: purchaseId,
         corrida_id: corridaId,
         provider_id: providerId,
-        subtotal, tax_total: taxTotal, total,
+        subtotal, tax_total: taxTotal,
+        total_before_discount: totalBruto,
+        discount_type: discountType, discount_value: discountValue, discount_amount: discountAmount,
+        total,
         items: resultado,
       });
     } catch (err) {
