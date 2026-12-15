@@ -245,6 +245,12 @@ app.use('/api/clientes', clientesRoutes(poolComercial));
 const ventasRoutes = require('./routes/ventas.routes');
 app.use('/api/ventas', ventasRoutes(poolComercial));
 
+// En server.js de la API de inventario, DEBAJO de esta línea que ya tienes:
+//   app.use('/api/ventas', ventasRoutes(poolComercial));
+// agrega (ojo: aquí va primero `pool` = tienditabd y luego `poolComercial`):
+
+const tomasRoutes = require('./routes/tomas.routes');
+app.use('/api/tomas', tomasRoutes(pool, poolComercial));
 
 // --- 4. BUSCAR POR NOMBRE ---
 app.get('/buscar-nombre', async (req, res) => {
