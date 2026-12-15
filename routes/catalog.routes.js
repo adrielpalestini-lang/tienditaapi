@@ -1,5 +1,5 @@
 // routes/catalog.routes.js  (API de inventario)
-// Gestión de productos para pos-compras (Electron).
+// Gestión de productos y proveedores para pos-compras (Electron).
 //
 // Regla del contador: NINGÚN producto se da de alta sin proveedor.
 // El precio es histórico: cada cambio agrega un registro en product_prices (nunca se sobrescribe).
@@ -449,6 +449,165 @@ module.exports = function catalogRoutes(pool, poolInv) {
     }
   });
 
+  // ============================================================
+  // PROVEEDORES
+  // GET  /api/catalog/providers?org_id=1&q=texto
+  // GET  /api/catalog/providers/:id?org_id=1
+  // POST /api/catalog/providers                 { org_id, ...datos }
+  // POST /api/catalog/providers/:id/update      { org_id, ...datos }
+  // No se permiten nombres ni RFC repetidos dentro de la organización.
+  // ============================================================
+  router.get('/providers', async (req, res) => {
+    const orgId = Number(req.query.org_id) || 1;
+    const q = String(req.query.q || '').trim();
+    const params = [orgId];
+    let cond = '';
+    if (q) {
+      params.push(`%${q}%`);
+      cond = `AND (pr.name ILIKE $2 OR pr.rfc ILIKE $2 OR pr.business_name ILIKE $2)`;
+    }
+    try {
+      const { rows } = await pool.query(
+        `SELECT pr.*,
+                (SELECT COUNT(*) FROM provider_products pp WHERE pp.provider_id = pr.id AND pp.org_id = pr.org_id)::int AS products_count,
+                (SELECT COUNT(*) FROM provider_products pp
+                   LEFT JOIN v_current_prices cp ON cp.org_id = pp.org_id
+                        AND cp.sku = (SELECT sku FROM products WHERE id = pp.product_id)
+                  WHERE pp.provider_id = pr.id AND pp.org_id = pr.org_id
+                    AND (cp.price_with_tax IS NULL OR cp.price_with_tax <= 0))::int AS products_sin_precio,
+                (SELECT COUNT(*) FROM purchases pu WHERE pu.provider_id = pr.id AND pu.org_id = pr.org_id)::int AS purchases_count,
+                (SELECT MAX(pu.purchase_date) FROM purchases pu WHERE pu.provider_id = pr.id AND pu.org_id = pr.org_id) AS last_purchase_date,
+                (SELECT COALESCE(SUM(pu.total), 0) FROM purchases pu WHERE pu.provider_id = pr.id AND pu.org_id = pr.org_id) AS total_purchased
+           FROM providers pr
+          WHERE pr.org_id = $1 ${cond}
+          ORDER BY pr.name`,
+        params
+      );
+      res.json(rows.map(proveedorJson));
+    } catch (err) {
+      console.error('[catalog/providers]', err);
+      res.status(500).json({ error: 'Error al cargar proveedores' });
+    }
+  });
+
+  router.get('/providers/:id', async (req, res) => {
+    const id = Number(req.params.id);
+    const orgId = Number(req.query.org_id) || 1;
+    try {
+      const pv = await pool.query('SELECT * FROM providers WHERE id = $1 AND org_id = $2', [id, orgId]);
+      if (!pv.rows.length) return res.status(404).json({ error: 'Proveedor no encontrado' });
+
+      const [productos, compras, resumen] = await Promise.all([
+        pool.query(
+          `SELECT p.sku, p.name, p.pieces_per_box, pp.is_primary,
+                  cp.price_with_tax, cp.cost_no_tax, cp.profit_pct,
+                  COALESCE(i.quantity, 0) AS stock_pos,
+                  lc.unit_cost AS last_cost_no_tax, lc.purchase_date AS last_purchase_date
+             FROM provider_products pp
+             JOIN products p ON p.id = pp.product_id
+             LEFT JOIN v_current_prices cp ON cp.sku = p.sku AND cp.org_id = pp.org_id
+             LEFT JOIN inventory i ON i.product_id = p.id AND i.org_id = pp.org_id AND i.warehouse_id = $3
+             LEFT JOIN LATERAL (
+                SELECT pd.unit_cost, pu.purchase_date
+                  FROM purchase_details pd JOIN purchases pu ON pu.id = pd.purchase_id
+                 WHERE pd.product_id = p.id AND pu.provider_id = pp.provider_id AND pu.org_id = pp.org_id
+                 ORDER BY pu.purchase_date DESC LIMIT 1
+             ) lc ON TRUE
+            WHERE pp.provider_id = $1 AND pp.org_id = $2
+            ORDER BY p.name`,
+          [id, orgId, Number(req.query.warehouse_id) || WAREHOUSE_DEFAULT]
+        ),
+        pool.query(
+          `SELECT pu.id, pu.purchase_date, pu.purchase_type, pu.folio, pu.subtotal, pu.tax_total,
+                  COALESCE(pu.total_before_discount, pu.total) AS total_before_discount,
+                  pu.discount_type, pu.discount_value, COALESCE(pu.discount_amount, 0) AS discount_amount, pu.total,
+                  u.name AS user_name,
+                  (SELECT COUNT(*) FROM purchase_details pd WHERE pd.purchase_id = pu.id)::int AS items_count,
+                  (SELECT COALESCE(SUM(pd.total_pieces), 0) FROM purchase_details pd WHERE pd.purchase_id = pu.id) AS pieces
+             FROM purchases pu
+             LEFT JOIN users u ON u.id = pu.user_id
+            WHERE pu.provider_id = $1 AND pu.org_id = $2
+            ORDER BY pu.purchase_date DESC
+            LIMIT 100`,
+          [id, orgId]
+        ),
+        pool.query(
+          `SELECT COUNT(*)::int AS purchases_count, COALESCE(SUM(total), 0) AS total_purchased,
+                  COALESCE(SUM(discount_amount), 0) AS total_discount, MAX(purchase_date) AS last_purchase_date
+             FROM purchases WHERE provider_id = $1 AND org_id = $2`,
+          [id, orgId]
+        ),
+      ]);
+
+      const r = resumen.rows[0];
+      res.json({
+        provider: proveedorJson(pv.rows[0]),
+        summary: {
+          purchases_count: r.purchases_count, total_purchased: n(r.total_purchased),
+          total_discount: n(r.total_discount), last_purchase_date: r.last_purchase_date,
+        },
+        products: productos.rows.map(x => ({
+          sku: x.sku, name: x.name, pieces_per_box: n(x.pieces_per_box) || 1, is_primary: x.is_primary,
+          price_with_tax: x.price_with_tax == null ? null : n(x.price_with_tax),
+          cost_no_tax: x.cost_no_tax == null ? null : n(x.cost_no_tax),
+          profit_pct: x.profit_pct == null ? null : n(x.profit_pct),
+          stock_pos: n(x.stock_pos),
+          last_cost_no_tax: x.last_cost_no_tax == null ? null : n(x.last_cost_no_tax),
+          last_purchase_date: x.last_purchase_date,
+        })),
+        purchases: compras.rows.map(x => ({
+          id: x.id, date: x.purchase_date, document_type: x.purchase_type, folio: x.folio,
+          subtotal: n(x.subtotal), tax_total: n(x.tax_total), total_before_discount: n(x.total_before_discount),
+          discount_type: x.discount_type, discount_value: n(x.discount_value), discount_amount: n(x.discount_amount),
+          total: n(x.total), user_name: x.user_name, items_count: x.items_count, pieces: n(x.pieces),
+        })),
+      });
+    } catch (err) {
+      console.error('[catalog/provider]', err);
+      res.status(500).json({ error: 'Error al consultar el proveedor' });
+    }
+  });
+
+  router.post('/providers', async (req, res) => {
+    const orgId = Number((req.body || {}).org_id) || 1;
+    const d = datosProveedor(req.body || {});
+    if (d.error) return res.status(400).json({ error: d.error });
+    try {
+      await revisarDuplicado(pool, orgId, d, null);
+      const { rows } = await pool.query(
+        `INSERT INTO providers (org_id, name, business_name, rfc, contact_phone, email, address, zip_code, tax_regime,
+                                suggested_margin_type, suggested_margin_value)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) RETURNING *`,
+        [orgId, d.name, d.business_name, d.rfc, d.contact_phone, d.email, d.address, d.zip_code, d.tax_regime,
+         d.margin_type, d.margin_value]
+      );
+      res.json({ success: true, provider: proveedorJson(rows[0]) });
+    } catch (err) {
+      responderError(res, err, '[catalog POST provider]', 'Error al crear el proveedor');
+    }
+  });
+
+  router.post('/providers/:id/update', async (req, res) => {
+    const id = Number(req.params.id);
+    const orgId = Number((req.body || {}).org_id) || 1;
+    const d = datosProveedor(req.body || {});
+    if (d.error) return res.status(400).json({ error: d.error });
+    try {
+      await revisarDuplicado(pool, orgId, d, id);
+      const { rows } = await pool.query(
+        `UPDATE providers SET name = $3, business_name = $4, rfc = $5, contact_phone = $6, email = $7, address = $8,
+                zip_code = $9, tax_regime = $10, suggested_margin_type = $11, suggested_margin_value = $12
+          WHERE id = $1 AND org_id = $2 RETURNING *`,
+        [id, orgId, d.name, d.business_name, d.rfc, d.contact_phone, d.email, d.address, d.zip_code, d.tax_regime,
+         d.margin_type, d.margin_value]
+      );
+      if (!rows.length) return res.status(404).json({ error: 'Proveedor no encontrado' });
+      res.json({ success: true, provider: proveedorJson(rows[0]) });
+    } catch (err) {
+      responderError(res, err, '[catalog update provider]', 'Error al guardar el proveedor');
+    }
+  });
+
   return router;
 };
 
@@ -678,6 +837,58 @@ async function stockInventario(db, codigo, almacen) {
     [codigo, almacen, id]
   );
   return { corrida_id: id, corrida_activa: !!activa, almacen, cantidad: Number(s.rows[0].total) || 0 };
+}
+
+
+// ----- Proveedores -----
+function proveedorJson(r) {
+  return {
+    id: r.id, org_id: r.org_id, name: r.name, business_name: r.business_name, rfc: r.rfc,
+    contact_phone: r.contact_phone, email: r.email, address: r.address, zip_code: r.zip_code, tax_regime: r.tax_regime,
+    suggested_margin_type: r.suggested_margin_type || 'pct',
+    suggested_margin_value: r.suggested_margin_value == null ? 25 : n(r.suggested_margin_value),
+    ...(r.products_count !== undefined ? {
+      products_count: r.products_count, products_sin_precio: r.products_sin_precio,
+      purchases_count: r.purchases_count, last_purchase_date: r.last_purchase_date,
+      total_purchased: n(r.total_purchased),
+    } : {}),
+  };
+}
+
+function datosProveedor(b) {
+  const name = txt(b.name, 150);
+  if (!name) return { error: 'El nombre es obligatorio' };
+  const rfc = txt(b.rfc, 15);
+  if (rfc && !/^[A-ZÑ&]{3,4}\d{6}[A-Z0-9]{3}$/i.test(rfc)) return { error: 'RFC inválido (12 o 13 caracteres)' };
+  const email = txt(b.email, 100);
+  if (email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) return { error: 'Email inválido' };
+  const zip = txt(b.zip_code, 10);
+  if (zip && !/^\d{5}$/.test(zip)) return { error: 'El código postal debe tener 5 dígitos' };
+  const marginType = b.suggested_margin_type === 'monto' ? 'monto' : 'pct';
+  const marginValue = n(b.suggested_margin_value);
+  if (marginValue < 0) return { error: 'El margen sugerido no puede ser negativo' };
+  if (marginType === 'pct' && marginValue > 1000) return { error: 'Margen sugerido demasiado alto' };
+  return {
+    name: name.toUpperCase(), business_name: txt(b.business_name, 200), rfc: rfc ? rfc.toUpperCase() : null,
+    contact_phone: txt(b.contact_phone, 20), email, address: txt(b.address), zip_code: zip,
+    tax_regime: txt(b.tax_regime, 100), margin_type: marginType, margin_value: r2(marginValue),
+  };
+}
+
+async function revisarDuplicado(pool, orgId, d, excluirId) {
+  const { rows } = await pool.query(
+    `SELECT id, name, rfc FROM providers
+      WHERE org_id = $1 AND id <> COALESCE($4, -1)
+        AND (UPPER(TRIM(name)) = $2 OR ($3::text IS NOT NULL AND UPPER(rfc) = $3))
+      LIMIT 1`,
+    [orgId, d.name, d.rfc, excluirId]
+  );
+  if (rows.length) {
+    const r = rows[0];
+    throw httpError(409, r.name.toUpperCase().trim() === d.name
+      ? `Ya existe un proveedor con el nombre ${r.name}`
+      : `El RFC ${d.rfc} ya está registrado con ${r.name}`);
+  }
 }
 
 function httpError(status, message) {
