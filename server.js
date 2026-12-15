@@ -252,6 +252,11 @@ app.use('/api/ventas', ventasRoutes(poolComercial));
 const tomasRoutes = require('./routes/tomas.routes');
 app.use('/api/tomas', tomasRoutes(pool, poolComercial));
 
+
+const reportesRoutes = require('./routes/reportes.routes');
+app.use('/api/reportes', reportesRoutes(poolComercial));
+
+
 // --- 4. BUSCAR POR NOMBRE ---
 app.get('/buscar-nombre', async (req, res) => {
     const term = req.query.q;
