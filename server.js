@@ -240,6 +240,11 @@ async function aplicarConteo(corridaId, cerrarCorrida) {
 const catalogRoutes = require('./routes/catalog.routes');
 app.use('/api/catalog', catalogRoutes(poolComercial, pool));
 
+const clientesRoutes = require('./routes/clientes.routes');
+app.use('/api/clientes', clientesRoutes(poolComercial));
+const ventasRoutes = require('./routes/ventas.routes');
+app.use('/api/ventas', ventasRoutes(poolComercial));
+
 
 // --- 4. BUSCAR POR NOMBRE ---
 app.get('/buscar-nombre', async (req, res) => {
