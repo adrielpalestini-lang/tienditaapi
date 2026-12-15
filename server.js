@@ -122,6 +122,52 @@ async function aplicarConteo(corridaId, cerrarCorrida) {
         const prodPorSku = new Map(prods.rows.map(p => [String(p.sku).trim(), p.id]));
         const sinProducto = new Set();
 
+
+        
+        // 3b. ✅ NUEVO: los productos contados que no existen en el POS se dan de alta (SIN precio)
+        //     con el nombre que tienen en Inventario, para que su existencia no se pierda.
+        const faltantes = codigos.filter(c => !prodPorSku.has(c));
+        const creadosSinPrecio = [];
+        if (faltantes.length) {
+            const nombres = await pool.query(`
+                SELECT c.codigo,
+                       COALESCE(
+                         (SELECT nombre FROM productos  WHERE codigo = c.codigo LIMIT 1),
+                         (SELECT nombre FROM inventario WHERE codigo = c.codigo AND id_corrida = $2
+                           ORDER BY fecha DESC NULLS LAST LIMIT 1),
+                         c.codigo
+                       ) AS nombre
+                  FROM unnest($1::varchar[]) AS c(codigo)
+            `, [faltantes, corridaId]);
+
+            for (const n of nombres.rows) {
+                const sku = String(n.codigo).trim();
+                const nombre = String(n.nombre).trim().slice(0, 150); // products.name es varchar(150)
+                const ins = await client.query(
+                    `INSERT INTO products (sku, name) VALUES ($1, $2)
+                     ON CONFLICT (sku) DO NOTHING
+                     RETURNING id`,
+                    [sku, nombre]
+                );
+                const id = ins.rows.length
+                    ? ins.rows[0].id
+                    : (await client.query('SELECT id FROM products WHERE sku = $1', [sku])).rows[0].id;
+                prodPorSku.set(sku, id);
+                creadosSinPrecio.push({ codigo: sku, nombre });
+            }
+        }
+
+        // 3c. Todos los productos contados quedan activos en la organización (sin esto no se ven en el POS)
+        const idsContados = [...new Set(codigos.map(c => prodPorSku.get(c)).filter(Boolean))];
+        if (idsContados.length) {
+            await client.query(
+                `INSERT INTO organization_products (org_id, product_id, is_active)
+                 SELECT $1, unnest($2::int[]), TRUE
+                 ON CONFLICT (org_id, product_id) DO NOTHING`,
+                [INV_ORG_ID, idsContados]
+            );
+        }
+
         let actualizados = 0, sinCambio = 0;
         for (const [key, contado] of porProductoAlmacen) {
             const [sku, whIdStr] = key.split('|');
@@ -172,7 +218,10 @@ async function aplicarConteo(corridaId, cerrarCorrida) {
             productos_actualizados: actualizados,
             productos_sin_cambio: sinCambio,
             // Contados pero sin registro en el POS (dar de alta por Recepción para que tengan precio y existencia)
-            codigos_sin_producto_en_pos: [...sinProducto],
+                        // Productos contados que no existían en el POS: se dieron de alta SIN precio
+            // (el POS no los vende hasta que se les ponga precio en Recepción o en el dashboard)
+            productos_nuevos_sin_precio: creadosSinPrecio,
+            codigos_sin_producto_en_pos: [...sinProducto], // debería quedar vacío
             // Nombres de almacén que no existen en warehouses: se aplicaron al almacén por defecto
             almacenes_sin_empatar: [...almacenesSinEmpatar],
         };
