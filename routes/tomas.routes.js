@@ -48,7 +48,8 @@ module.exports = function tomasRoutes(poolInv, pool) {
           `SELECT reference_id AS corrida_id, COUNT(*)::int AS ajustes,
                   COALESCE(SUM(quantity_after - quantity_before) FILTER (WHERE quantity_after < quantity_before), 0) AS faltante,
                   COALESCE(SUM(quantity_after - quantity_before) FILTER (WHERE quantity_after > quantity_before), 0) AS sobrante,
-                  ${LOCAL('MAX(created_at)')} AS aplicada
+                  ${LOCAL('MAX(created_at)')} AS aplicada,
+                  BOOL_OR(COALESCE(notes, '') LIKE 'Conciliación toma #%') AS conciliacion
              FROM inventory_movements
             WHERE reference_type = 'inventory_count' AND org_id = $1
             GROUP BY reference_id`,
@@ -63,7 +64,11 @@ module.exports = function tomasRoutes(poolInv, pool) {
           capturas: t.capturas, capturas_recepcion: t.capturas_recepcion, productos: t.productos,
           piezas_contadas: n(t.piezas_contadas), piezas_recepcion: n(t.piezas_recepcion),
           usuarios: t.usuarios, almacenes: t.almacenes, ultima_captura: t.ultima_captura, nuevos: t.nuevos,
-          aplicada: a ? { fecha: a.aplicada, ajustes: a.ajustes, faltante: n(a.faltante), sobrante: n(a.sobrante) } : null,
+          aplicada: a ? {
+            fecha: a.aplicada, ajustes: a.ajustes, faltante: n(a.faltante), sobrante: n(a.sobrante),
+            // true = se cuadró con "Cuadrar existencia" (carga a la existencia), no es merma
+            conciliacion: !!a.conciliacion,
+          } : null,
         };
       }));
     } catch (err) {
@@ -173,7 +178,7 @@ module.exports = function tomasRoutes(poolInv, pool) {
         pool.query(
           `SELECT p.sku, p.name, w.name AS warehouse, im.quantity_before AS antes, im.quantity_after AS despues,
                   im.quantity_after - im.quantity_before AS diferencia,
-                  cp.cost_no_tax, ${LOCAL('im.created_at')} AS fecha
+                  cp.cost_no_tax, ${LOCAL('im.created_at')} AS fecha, im.notes
              FROM inventory_movements im
              JOIN products p ON p.id = im.product_id
              LEFT JOIN warehouses w ON w.id = im.warehouse_id
@@ -190,6 +195,7 @@ module.exports = function tomasRoutes(poolInv, pool) {
         return {
           sku: a.sku, name: a.name, warehouse: a.warehouse, antes: n(a.antes), despues: n(a.despues),
           diferencia: dif, costo: cost, valor: cost == null ? null : r2(dif * cost), fecha: a.fecha,
+          conciliacion: /^Conciliación toma #/.test(a.notes || ''), nota: a.notes,
         };
       });
       const valor = (f) => r2(difs.filter(f).reduce((s, d) => s + (d.valor || 0), 0));
@@ -214,6 +220,8 @@ module.exports = function tomasRoutes(poolInv, pool) {
           valor_faltante: -valor(d => d.diferencia < 0),
           valor_sobrante: valor(d => d.diferencia > 0),
           sin_costo: difs.filter(d => d.costo == null).length,
+          // true = la existencia se cuadró con "Cuadrar existencia": son piezas aplicadas, no faltantes/sobrantes
+          conciliacion: difs.some(d => d.conciliacion),
         },
         por_usuario: porUsuario.rows.map(u => {
           const horas = n(u.horas);

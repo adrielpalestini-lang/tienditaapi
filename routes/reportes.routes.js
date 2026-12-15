@@ -558,6 +558,8 @@ module.exports = function reportesRoutes(pool) {
            JOIN products p ON p.id = im.product_id
            LEFT JOIN v_current_prices cp ON cp.sku = p.sku AND cp.org_id = im.org_id
           WHERE im.reference_type = 'inventory_count' AND im.org_id = $3 AND ${RANGO('im.created_at')}
+            -- Las conciliaciones (carga de existencia) no son merma: no se cuentan
+            AND COALESCE(im.notes, '') NOT LIKE 'Conciliación toma #%'
           GROUP BY p.sku, p.name, categoria, cp.cost_no_tax
           ORDER BY neto ASC`,
         [from, to, orgId]
@@ -592,7 +594,7 @@ module.exports = function reportesRoutes(pool) {
           { label: 'Piezas sobrantes', value: totals.sobrante, type: 'num' },
           { label: 'Faltan en 2 o más tomas', value: data.filter(r => r.tomas >= 2 && r.neto < 0).length, type: 'int' },
         ],
-        notes: 'Ajustes que hicieron las tomas finalizadas en el rango: existencia del sistema vs. lo contado. Los productos que faltan en varias tomas son candidatos a merma o robo.',
+        notes: 'Ajustes que hicieron las tomas finalizadas en el rango: existencia del sistema vs. lo contado. No incluye las tomas cuadradas con "Cuadrar existencia" (carga inicial). Los productos que faltan en varias tomas son candidatos a merma o robo.',
       };
     },
 
