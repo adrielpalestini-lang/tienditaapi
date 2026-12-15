@@ -233,6 +233,14 @@ async function aplicarConteo(corridaId, cerrarCorrida) {
     }
 }
 
+// En server.js de la API de inventario, justo DEBAJO de esta línea que ya tienes:
+//   app.use('/api/reception', receptionRoutes(poolComercial, pool));
+// agrega:
+
+const catalogRoutes = require('./routes/catalog.routes');
+app.use('/api/catalog', catalogRoutes(poolComercial, pool));
+
+
 // --- 4. BUSCAR POR NOMBRE ---
 app.get('/buscar-nombre', async (req, res) => {
     const term = req.query.q;
